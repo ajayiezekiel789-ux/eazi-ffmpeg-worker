@@ -1,17 +1,22 @@
+import asyncio
 import hashlib
 import os
 import subprocess
 import tempfile
 import textwrap
 import time
+import edge_tts
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 import requests
 
 app = FastAPI()
 
-ELEVENLABS_API_KEY = os.environ["ELEVENLABS_API_KEY"]
-ELEVENLABS_VOICE_ID = os.environ["ELEVENLABS_VOICE_ID"]
+# Default to Nigerian English male voice; override anytime via EDGE_TTS_VOICE on Railway
+# Options: "en-NG-AbeoNeural", "en-NG-EzinneNeural", "en-US-AndrewNeural", "en-US-AriaNeural"
+EDGE_TTS_VOICE = os.getenv("EDGE_TTS_VOICE", "en-NG-AbeoNeural")
+EDGE_TTS_RATE = os.getenv("EDGE_TTS_RATE", "+0%")
+
 CLOUDINARY_CLOUD_NAME = os.environ["CLOUDINARY_CLOUD_NAME"]
 CLOUDINARY_API_KEY = os.environ["CLOUDINARY_API_KEY"]
 CLOUDINARY_API_SECRET = os.environ["CLOUDINARY_API_SECRET"]
@@ -33,14 +38,13 @@ def escape_drawtext(text: str) -> str:
     )
 
 
-def synth_audio(text: str, out_path: str) -> None:
-    url = f"https://api.elevenlabs.io/v1/text-to-speech/{ELEVENLABS_VOICE_ID}"
-    headers = {"xi-api-key": ELEVENLABS_API_KEY, "Content-Type": "application/json"}
-    payload = {"text": text, "model_id": "eleven_multilingual_v2"}
-    resp = requests.post(url, headers=headers, json=payload, timeout=60)
-    resp.raise_for_status()
-    with open(out_path, "wb") as f:
-        f.write(resp.content)
+async def synth_audio(text: str, out_path: str) -> None:
+    communicate = edge_tts.Communicate(
+        text=text.strip(),
+        voice=EDGE_TTS_VOICE,
+        rate=EDGE_TTS_RATE,
+    )
+    await communicate.save(out_path)
 
 
 def upload_to_cloudinary(mp4_path: str) -> str:
@@ -64,7 +68,7 @@ def upload_to_cloudinary(mp4_path: str) -> str:
 
 
 @app.post("/render")
-def render_video(req: RenderRequest):
+async def render_video(req: RenderRequest):
     scenes = req.data
     if not scenes:
         raise HTTPException(status_code=400, detail="No scenes provided")
@@ -86,7 +90,7 @@ def render_video(req: RenderRequest):
             with open(img_path, "wb") as f:
                 f.write(img_resp.content)
 
-            synth_audio(voice_text, aud_path)
+            await synth_audio(voice_text, aud_path)
 
             vf = (
                 "scale=1080:1920:force_original_aspect_ratio=decrease,"
