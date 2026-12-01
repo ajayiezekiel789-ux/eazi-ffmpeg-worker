@@ -118,6 +118,8 @@ async def render_video(req: RenderRequest):
                 "libx264",
                 "-preset",
                 "ultrafast",
+                "-threads",
+                "1",
                 "-tune",
                 "stillimage",
                 "-c:a",
