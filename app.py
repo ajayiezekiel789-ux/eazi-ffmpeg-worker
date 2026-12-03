@@ -69,18 +69,22 @@ def upload_to_cloudinary(mp4_path: str) -> str:
 
 @app.post("/render")
 async def render_video(req: RenderRequest):
-    scenes = req.data
-    if not scenes:
+    raw_data = req.data
+    if not raw_data:
         raise HTTPException(status_code=400, detail="No scenes provided")
+
+    if isinstance(raw_data[0], dict) and isinstance(raw_data[0].get("scenes"), list):
+        scenes = raw_data[0]["scenes"]
+    else:
+        scenes = raw_data
 
     with tempfile.TemporaryDirectory() as tmp:
         clip_paths = []
         for idx, item in enumerate(scenes):
-            sc = item.get("scenes", item)
+            sc = item.get("scenes", item) if isinstance(item, dict) else item
             img_url = sc["image_url"]
             voice_text = sc["voiceover"]
             caption_text = escape_drawtext(sc.get("on_screen_text", ""))
-
             img_path = os.path.join(tmp, f"scene_{idx}.jpg")
             aud_path = os.path.join(tmp, f"scene_{idx}.mp3")
             clip_path = os.path.join(tmp, f"clip_{idx}.mp4")
