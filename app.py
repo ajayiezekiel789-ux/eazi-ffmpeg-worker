@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import textwrap
 import time
+from urllib.parse import urlparse
 import edge_tts
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
@@ -36,6 +37,21 @@ def escape_drawtext(text: str) -> str:
         .replace("'", "\\'")
         .replace("%", "\\%")
     )
+
+
+def is_video_url(url: str) -> bool:
+    path = urlparse(url).path.lower()
+    return path.endswith((".mp4", ".mov", ".webm", ".m4v")) or "/videos/" in url.lower()
+
+
+def download_stream_to_file(url: str, out_path: str, timeout: int = 90) -> None:
+    # Stream in chunks so large stock clips don't spike RAM at once
+    with requests.get(url, stream=True, timeout=timeout) as resp:
+        resp.raise_for_status()
+        with open(out_path, "wb") as f:
+            for chunk in resp.iter_content(chunk_size=65536):
+                if chunk:
+                    f.write(chunk)
 
 
 async def synth_audio(text: str, out_path: str) -> None:
@@ -82,23 +98,26 @@ async def render_video(req: RenderRequest):
         clip_paths = []
         for idx, item in enumerate(scenes):
             sc = item.get("scenes", item) if isinstance(item, dict) else item
-            img_url = sc["image_url"]
+            media_url = sc.get("video_url") or sc.get("image_url")
+            if not media_url:
+                raise HTTPException(status_code=400, detail=f"Missing media URL on scene {idx}")
+
             voice_text = sc["voiceover"]
             caption_text = escape_drawtext(sc.get("on_screen_text", ""))
-            img_path = os.path.join(tmp, f"scene_{idx}.jpg")
             aud_path = os.path.join(tmp, f"scene_{idx}.mp3")
             clip_path = os.path.join(tmp, f"clip_{idx}.mp4")
 
-            img_resp = requests.get(img_url, timeout=60)
-            img_resp.raise_for_status()
-            with open(img_path, "wb") as f:
-                f.write(img_resp.content)
+            video_mode = is_video_url(media_url)
+            src_ext = ".mp4" if video_mode else ".jpg"
+            src_path = os.path.join(tmp, f"scene_{idx}{src_ext}")
 
+            download_stream_to_file(media_url, src_path)
             await synth_audio(voice_text, aud_path)
 
+            # Full-bleed 1080x1920 (9:16) crop + 30fps normalization + subtle readability tint
             vf = (
-                "scale=1080:1920:force_original_aspect_ratio=decrease,"
-                "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,format=yuv420p"
+                "scale=1080:1920:force_original_aspect_ratio=increase,"
+                "crop=1080:1920,setsar=1,fps=30,eq=brightness=-0.08,format=yuv420p"
             )
             if caption_text:
                 vf += (
@@ -107,34 +126,76 @@ async def render_video(req: RenderRequest):
                     "x=(w-text_w)/2:y=h*0.72"
                 )
 
-            cmd = [
-                "ffmpeg",
-                "-y",
-                "-loop",
-                "1",
-                "-i",
-                img_path,
-                "-i",
-                aud_path,
-                "-vf",
-                vf,
-                "-c:v",
-                "libx264",
-                "-preset",
-                "ultrafast",
-                "-threads",
-                "1",
-                "-tune",
-                "stillimage",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "128k",
-                "-shortest",
-                clip_path,
-            ]
+            if video_mode:
+                # Loop video clip if shorter than voiceover, strip stock clip audio (-an),
+                # and stop cleanly when voiceover finishes (-shortest)
+                cmd = [
+                    "ffmpeg",
+                    "-y",
+                    "-stream_loop",
+                    "-1",
+                    "-i",
+                    src_path,
+                    "-i",
+                    aud_path,
+                    "-vf",
+                    vf,
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "1:a:0",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-threads",
+                    "1",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "128k",
+                    "-shortest",
+                    clip_path,
+                ]
+            else:
+                # Static image fallback
+                cmd = [
+                    "ffmpeg",
+                    "-y",
+                    "-loop",
+                    "1",
+                    "-i",
+                    src_path,
+                    "-i",
+                    aud_path,
+                    "-vf",
+                    vf,
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "1:a:0",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-threads",
+                    "1",
+                    "-tune",
+                    "stillimage",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "128k",
+                    "-shortest",
+                    clip_path,
+                ]
+
             subprocess.run(cmd, check=True)
             clip_paths.append(clip_path)
+
+            # Free downloaded source media immediately after encoding the scene
+            if os.path.exists(src_path):
+                os.remove(src_path)
 
         concat_txt = os.path.join(tmp, "concat.txt")
         with open(concat_txt, "w") as f:
