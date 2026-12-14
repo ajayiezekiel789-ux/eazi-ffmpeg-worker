@@ -3,7 +3,6 @@ import hashlib
 import os
 import subprocess
 import tempfile
-import textwrap
 import time
 from urllib.parse import urlparse
 import edge_tts
@@ -22,21 +21,11 @@ CLOUDINARY_CLOUD_NAME = os.environ["CLOUDINARY_CLOUD_NAME"]
 CLOUDINARY_API_KEY = os.environ["CLOUDINARY_API_KEY"]
 CLOUDINARY_API_SECRET = os.environ["CLOUDINARY_API_SECRET"]
 
-FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+FONT_NAME = "DejaVu Sans"
 
 
 class RenderRequest(BaseModel):
     data: list[dict]
-
-
-def escape_drawtext(text: str) -> str:
-    wrapped = "\n".join(textwrap.wrap(text.strip(), width=26)) if text.strip() else ""
-    return (
-        wrapped.replace("\\", "\\\\")
-        .replace(":", "\\:")
-        .replace("'", "\\'")
-        .replace("%", "\\%")
-    )
 
 
 def is_video_url(url: str) -> bool:
@@ -54,13 +43,123 @@ def download_stream_to_file(url: str, out_path: str, timeout: int = 90) -> None:
                     f.write(chunk)
 
 
-async def synth_audio(text: str, out_path: str) -> None:
+def format_ass_time(seconds: float) -> str:
+    seconds = max(0.0, seconds)
+    hrs = int(seconds // 3600)
+    mins = int((seconds % 3600) // 60)
+    secs = int(seconds % 60)
+    cs = int(round((seconds - int(seconds)) * 100))
+    if cs >= 100:
+        secs += 1
+        cs = 0
+    return f"{hrs}:{mins:02d}:{secs:02d}.{cs:02d}"
+
+
+def escape_ass_text(text: str) -> str:
+    return (
+        text.replace("\\", "\\\\")
+        .replace("{", "\\{")
+        .replace("}", "\\}")
+        .replace("\n", " ")
+    )
+
+
+async def synth_audio(text: str, out_path: str) -> list[dict]:
+    """Generate MP3 audio via Edge TTS and collect exact word-level timestamps."""
     communicate = edge_tts.Communicate(
         text=text.strip(),
         voice=EDGE_TTS_VOICE,
         rate=EDGE_TTS_RATE,
+        boundary="WordBoundary",
     )
-    await communicate.save(out_path)
+    words: list[dict] = []
+    with open(out_path, "wb") as audio_file:
+        async for chunk in communicate.stream():
+            chunk_type = chunk.get("type")
+            if chunk_type == "audio":
+                audio_file.write(chunk["data"])
+            elif chunk_type == "WordBoundary":
+                word_text = chunk.get("text", "").strip()
+                if word_text:
+                    # Edge TTS offsets & durations are in 100-nanosecond ticks (1s = 10,000,000 ticks)
+                    start_s = chunk["offset"] / 10_000_000.0
+                    dur_s = max(0.08, chunk["duration"] / 10_000_000.0)
+                    words.append(
+                        {
+                            "text": word_text,
+                            "start": start_s,
+                            "end": start_s + dur_s,
+                        }
+                    )
+    return words
+
+
+def build_animated_ass(words: list[dict], fallback_text: str, ass_path: str) -> None:
+    """
+    Create CapCut-style 3-word phrase chunks with:
+    - Subtle pop-in scale animation (114% -> 100%) on each phrase
+    - Active spoken word highlighted in Warm Gold (#FFE600) while surrounding words stay White
+    """
+    # ASS colors are &HAABBGGRR: White = &H00FFFFFF, Warm Gold (#FFE600) = &H0000E6FF
+    white_color = "&H00FFFFFF"
+    gold_color = "&H0000E6FF"
+
+    header = f"""[Script Info]
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: 1920
+WrapStyle: 2
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Caption,{FONT_NAME},68,{white_color},{gold_color},&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,5,3,2,60,60,440,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+    events: list[str] = []
+
+    if words:
+        chunk_size = 3
+        chunks = [words[i : i + chunk_size] for i in range(0, len(words), chunk_size)]
+
+        for chunk in chunks:
+            for active_idx, active_word in enumerate(chunk):
+                seg_start = active_word["start"]
+                if active_idx + 1 < len(chunk):
+                    seg_end = max(seg_start + 0.06, chunk[active_idx + 1]["start"])
+                else:
+                    seg_end = active_word["end"] + 0.08
+
+                # Subtle pop-in only when the 3-word phrase first appears
+                pop_tag = (
+                    r"\fscx114\fscy114\t(0,90,\fscx100\fscy100)"
+                    if active_idx == 0
+                    else ""
+                )
+
+                styled_parts = []
+                for idx, w in enumerate(chunk):
+                    clean_w = escape_ass_text(w["text"])
+                    if idx == active_idx:
+                        styled_parts.append(f"{{\\c{gold_color}}}{clean_w}{{\\c{white_color}}}")
+                    else:
+                        styled_parts.append(clean_w)
+
+                line_body = " ".join(styled_parts)
+                prefix = f"{{{pop_tag}}}" if pop_tag else ""
+                events.append(
+                    f"Dialogue: 0,{format_ass_time(seg_start)},{format_ass_time(seg_end)},Caption,,0,0,0,,{prefix}{line_body}"
+                )
+    elif fallback_text.strip():
+        clean_fb = escape_ass_text(fallback_text.strip())
+        events.append(
+            f"Dialogue: 0,0:00:00.00,0:00:15.00,Caption,,0,0,0,,{{\\fscx114\\fscy114\\t(0,110,\\fscx100\\fscy100)}}{clean_fb}"
+        )
+
+    with open(ass_path, "w", encoding="utf-8") as f:
+        f.write(header + "\n".join(events) + "\n")
 
 
 def upload_to_cloudinary(mp4_path: str) -> str:
@@ -103,8 +202,9 @@ async def render_video(req: RenderRequest):
                 raise HTTPException(status_code=400, detail=f"Missing media URL on scene {idx}")
 
             voice_text = sc["voiceover"]
-            caption_text = escape_drawtext(sc.get("on_screen_text", ""))
+            fallback_caption = sc.get("on_screen_text", "")
             aud_path = os.path.join(tmp, f"scene_{idx}.mp3")
+            ass_path = os.path.join(tmp, f"scene_{idx}.ass")
             clip_path = os.path.join(tmp, f"clip_{idx}.mp4")
 
             video_mode = is_video_url(media_url)
@@ -112,23 +212,20 @@ async def render_video(req: RenderRequest):
             src_path = os.path.join(tmp, f"scene_{idx}{src_ext}")
 
             download_stream_to_file(media_url, src_path)
-            await synth_audio(voice_text, aud_path)
+            word_timings = await synth_audio(voice_text, aud_path)
+            build_animated_ass(word_timings, fallback_caption, ass_path)
 
-            # Full-bleed 1080x1920 (9:16) crop + 30fps normalization + subtle readability tint
+            # Escape path for FFmpeg ass filter
+            escaped_ass = ass_path.replace("\\", "/").replace(":", "\\:")
+
+            # Full-bleed 1080x1920 (9:16) crop + 30fps normalization + subtle readability tint + animated captions
             vf = (
                 "scale=1080:1920:force_original_aspect_ratio=increase,"
-                "crop=1080:1920,setsar=1,fps=30,eq=brightness=-0.08,format=yuv420p"
+                "crop=1080:1920,setsar=1,fps=30,eq=brightness=-0.08,"
+                f"ass='{escaped_ass}',format=yuv420p"
             )
-            if caption_text:
-                vf += (
-                    f",drawtext=fontfile={FONT_PATH}:text='{caption_text}':"
-                    "fontcolor=white:fontsize=54:box=1:boxcolor=black@0.65:boxborderw=18:"
-                    "x=(w-text_w)/2:y=h*0.72"
-                )
 
             if video_mode:
-                # Loop video clip if shorter than voiceover, strip stock clip audio (-an),
-                # and stop cleanly when voiceover finishes (-shortest)
                 cmd = [
                     "ffmpeg",
                     "-y",
@@ -158,7 +255,6 @@ async def render_video(req: RenderRequest):
                     clip_path,
                 ]
             else:
-                # Static image fallback
                 cmd = [
                     "ffmpeg",
                     "-y",
@@ -193,7 +289,6 @@ async def render_video(req: RenderRequest):
             subprocess.run(cmd, check=True)
             clip_paths.append(clip_path)
 
-            # Free downloaded source media immediately after encoding the scene
             if os.path.exists(src_path):
                 os.remove(src_path)
 
